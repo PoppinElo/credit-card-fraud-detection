@@ -19,3 +19,9 @@ data/processed/
 # Model artifacts
 models/*
 !models/.gitkeep
+
+# MLflow tracking
+mlruns/
+mlflow.db
+mlflow.db-shm
+mlflow.db-wal

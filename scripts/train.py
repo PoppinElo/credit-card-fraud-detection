@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pandas as pd
 import yaml
+import mlflow
 
 
 # Project root
@@ -35,111 +36,174 @@ def main(config_path):
 
     print(f"Experiment: {config['experiment']['name']}")
 
-    # 2. Load training data
-    train_path = PROJECT_ROOT / config["data"]["train_path"]
-    train_df = pd.read_csv(train_path)
+    # 2. Configure MLflow
+    mlflow.set_tracking_uri("sqlite:///mlflow.db")
+    mlflow.set_experiment(config["experiment"]["name"])
 
-    target = config["data"]["target"]
-    id_column = config["data"]["id_column"]
+    # 3. Start MLflow run
+    with mlflow.start_run(
+        run_name=config["experiment"]["run_name"]
+    ):
 
-    ids = train_df[id_column]
+        # Log experiment parameters
+        mlflow.log_param("model_name", config["model"]["name"])
 
-    X = train_df.drop(columns=[target, id_column])
-    y = train_df[target]
+        mlflow.log_params({
+            f"model_{key}": value
+            for key, value in config["model"]["params"].items()
+        })
 
-    print(f"Dataset shape: {X.shape}")
-    print(f"Fraud prevalence: {y.mean():.4%}")
+        mlflow.log_params({
+            f"validation_{key}": value
+            for key, value in config["validation"].items()
+        })
 
-    # 3. Build preprocessing pipeline
-    feature_types = identify_feature_types(X)
-    preprocessor = build_preprocessor(feature_types)
+        # 4. Load training data
+        train_path = PROJECT_ROOT / config["data"]["train_path"]
+        train_df = pd.read_csv(train_path)
 
-    # 4. Build model
-    model = build_logistic_regression(
-        preprocessor=preprocessor,
-        **config["model"]["params"],
-    )
+        target = config["data"]["target"]
+        id_column = config["data"]["id_column"]
 
-    # 5. Configure cross-validation
-    validation_config = config["validation"]
+        ids = train_df[id_column]
 
-    splits_path = PROJECT_ROOT / "data" / "splits" / (
-        f"stratified_{validation_config['n_splits']}"
-        f"fold_seed{validation_config['random_state']}.npz"
-    )
+        X = train_df.drop(columns=[target, id_column])
+        y = train_df[target]
 
-    if splits_path.exists():
+        print(f"Dataset shape: {X.shape}")
+        print(f"Fraud prevalence: {y.mean():.4%}")
 
-        print("\nLoading existing cross-validation splits...")
+        # Log dataset information
+        mlflow.log_params({
+            "n_samples": X.shape[0],
+            "n_features": X.shape[1],
+            "fraud_prevalence": round(y.mean(), 6),
+        })
 
-        cv_splits = load_cv_splits(
-            path=splits_path,
-            ids=ids,
+        # 5. Build preprocessing pipeline
+        feature_types = identify_feature_types(X)
+        preprocessor = build_preprocessor(feature_types)
+
+        # 6. Build model
+        model = build_logistic_regression(
+            preprocessor=preprocessor,
+            **config["model"]["params"],
         )
 
-    else:
+        # 7. Configure cross-validation
+        validation_config = config["validation"]
 
-        print("\nGenerating cross-validation splits...")
-
-        cv = build_cross_validation(
-            n_splits=validation_config["n_splits"],
-            shuffle=validation_config["shuffle"],
-            random_state=validation_config["random_state"],
+        splits_path = PROJECT_ROOT / "data" / "splits" / (
+            f"stratified_{validation_config['n_splits']}"
+            f"fold_seed{validation_config['random_state']}.npz"
         )
 
-        cv_splits = build_cv_splits(
+        if splits_path.exists():
+
+            print("\nLoading existing cross-validation splits...")
+
+            cv_splits = load_cv_splits(
+                path=splits_path,
+                ids=ids,
+            )
+
+        else:
+
+            print("\nGenerating cross-validation splits...")
+
+            cv = build_cross_validation(
+                n_splits=validation_config["n_splits"],
+                shuffle=validation_config["shuffle"],
+                random_state=validation_config["random_state"],
+            )
+
+            cv_splits = build_cv_splits(
+                X=X,
+                y=y,
+                cv=cv,
+                ids=ids,
+            )
+
+            save_cv_splits(
+                splits=cv_splits,
+                path=splits_path,
+                n_samples=len(X),
+            )
+
+            print(f"Splits saved in: {splits_path}")
+
+        scoring = get_scoring_metrics()
+
+        # 8. Train and evaluate model
+        print("\nRunning cross-validation...")
+
+        results = run_cross_validation(
+            model=model,
             X=X,
             y=y,
-            cv=cv,
-            ids=ids,
+            cv=cv_splits,
+            scoring=scoring,
+            n_jobs=validation_config["n_jobs"],
+        )
+        
+        # Log metrics by fold
+        for _, row in results["fold_results"].iterrows():
+
+            mlflow.log_metrics({
+                "train_roc_auc": row["train_roc_auc"],
+                "validation_roc_auc": row["validation_roc_auc"],
+                "train_average_precision": row["train_average_precision"],
+                "validation_average_precision": row["validation_average_precision"],
+            }, step=int(row["fold"]))
+
+        # Log aggregated metrics
+        summary = results["metric_summary"]
+
+        for metric_name, row in summary.iterrows():
+
+            # metric_prefix = metric_name.lower().replace(" ", "_")
+            metric_prefix = metric_name.lower().replace("-", "_").replace(" ", "_")
+
+            mlflow.log_metrics({
+                f"train_{metric_prefix}_mean": row["train_mean"],
+                f"train_{metric_prefix}_std": row["train_std"],
+                f"validation_{metric_prefix}_mean": row["validation_mean"],
+                f"validation_{metric_prefix}_std": row["validation_std"],
+            })
+
+        # 9. Display results
+        print("\nResults by fold:")
+        print(results["fold_results"].to_string(index=False))
+
+        print("\nMetric summary:")
+        print(results["metric_summary"].to_string())
+
+        # 10. Save results
+        output_dir = PROJECT_ROOT / "reports" / "modeling"
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        run_name = config["experiment"]["run_name"]
+
+        results["fold_results"].to_csv(
+            output_dir / f"{run_name}_folds.csv",
+            index=False,
         )
 
-        save_cv_splits(
-            splits=cv_splits,
-            path=splits_path,
-            n_samples=len(X),
+        results["metric_summary"].to_csv(
+            output_dir / f"{run_name}_summary.csv",
         )
 
-        print(f"Splits saved in: {splits_path}")
-
-    scoring = get_scoring_metrics()
-
-    # 6. Train and evaluate model
-    print("\nRunning cross-validation...")
-
-    results = run_cross_validation(
-        model=model,
-        X=X,
-        y=y,
-        cv=cv_splits,
-        scoring=scoring,
-        n_jobs=validation_config["n_jobs"],
-    )
-
-    # 7. Display results
-    print("\nResults by fold:")
-    print(results["fold_results"].to_string(index=False))
-
-    print("\nMetric summary:")
-    print(results["metric_summary"].to_string())
-
-    # 8. Save results
-    output_dir = PROJECT_ROOT / "reports" / "modeling"
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    run_name = config["experiment"]["run_name"]
-
-    results["fold_results"].to_csv(
-        output_dir / f"{run_name}_folds.csv",
-        index=False,
-    )
-
-    results["metric_summary"].to_csv(
-        output_dir / f"{run_name}_summary.csv",
-    )
-
-    print(f"\nResults saved in: {output_dir}")
-    print("Experiment completed successfully.")
+        print(f"\nResults saved in: {output_dir}")
+        print("Experiment completed successfully.")
+        
+        # Log experiment artifacts
+        mlflow.log_artifact(str(config_path))
+        mlflow.log_artifact(
+            str(output_dir / f"{run_name}_folds.csv")
+        )
+        mlflow.log_artifact(
+            str(output_dir / f"{run_name}_summary.csv")
+        )
 
 
 if __name__ == "__main__":

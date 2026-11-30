@@ -1,7 +1,15 @@
-cat > requirements.txt <<'EOF'
+# Data manipulation
 pandas>=2.3,<3.0
 numpy>=2.2,<3.0
+
+# Machine learning
+scikit-learn>=1.7,<2.0
+PyYAML>=6.0,<7.0
+
+# Experiment tracking
+mlflow>=3.14,<4.0
+
+# Database
 SQLAlchemy>=2.0,<3.0
 psycopg2-binary>=2.9,<3.0
 python-dotenv>=1.2,<2.0
-EOF
