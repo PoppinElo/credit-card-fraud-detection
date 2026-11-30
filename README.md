@@ -229,4 +229,4 @@ Results, experiments, and relevant findings will be documented as the project pr
 
 **Project Status:** In Development
 
-**Author:** [Your Name]
+**Author:** Kevin Juan Román Rafaele
