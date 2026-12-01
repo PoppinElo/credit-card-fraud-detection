@@ -1,6 +1,7 @@
 import argparse
 import sys
 from pathlib import Path
+import json
 
 import pandas as pd
 import yaml
@@ -13,11 +14,9 @@ sys.path.append(str(PROJECT_ROOT))
 
 
 # Project modules
-from src.features.preprocessing import (
-    identify_feature_types,
-    build_preprocessor,
-)
-from src.models.baseline import build_logistic_regression
+from src.features.preprocessing import DynamicPreprocessor
+from src.features.selection import select_features
+from src.models.registry import build_model
 from src.models.validation import (
     build_cross_validation,
     build_cv_splits,
@@ -26,6 +25,15 @@ from src.models.validation import (
     get_scoring_metrics,
 )
 from src.models.train import run_cross_validation
+from src.visualization.evaluation_plots import (
+    calculate_threshold_metrics,
+    summarize_threshold_metrics,
+    plot_threshold_metrics,
+    calculate_fixed_risk_bins,
+    plot_fixed_risk_bins,
+    calculate_quantile_risk_bins,
+    plot_quantile_risk_bins,
+)
 
 
 def main(config_path):
@@ -70,6 +78,19 @@ def main(config_path):
         X = train_df.drop(columns=[target, id_column])
         y = train_df[target]
 
+        # Feature selection
+        features_config = config.get("features", {})
+
+        feature_names = features_config.get("columns")
+        feature_set_name = features_config.get("name", "all_features")
+
+        raw_feature_names = X.columns.tolist()
+
+        X = select_features(X, feature_names)
+
+        print(f"Feature set: {feature_set_name}")
+        print(f"Selected features: {X.shape[1]}")
+
         print(f"Dataset shape: {X.shape}")
         print(f"Fraud prevalence: {y.mean():.4%}")
 
@@ -81,13 +102,15 @@ def main(config_path):
         })
 
         # 5. Build preprocessing pipeline
-        feature_types = identify_feature_types(X)
-        preprocessor = build_preprocessor(feature_types)
+        preprocessor = DynamicPreprocessor()
 
         # 6. Build model
-        model = build_logistic_regression(
+        model_name = config["model"]["name"]
+
+        model = build_model(
+            model_name=model_name,
             preprocessor=preprocessor,
-            **config["model"]["params"],
+            params=config["model"]["params"],
         )
 
         # 7. Configure cross-validation
@@ -141,11 +164,23 @@ def main(config_path):
             model=model,
             X=X,
             y=y,
+            ids=ids,
             cv=cv_splits,
             scoring=scoring,
             n_jobs=validation_config["n_jobs"],
         )
-        
+
+        # Extract transformed feature names from a fitted model
+        fitted_model = results["cv_results"]["estimator"][0]
+
+        fitted_preprocessor = fitted_model.named_steps["preprocessor"]
+
+        transformed_feature_names = (
+            fitted_preprocessor.get_feature_names_out().tolist()
+        )
+
+        print(f"Transformed features: {len(transformed_feature_names)}")
+
         # Log metrics by fold
         for _, row in results["fold_results"].iterrows():
 
@@ -179,10 +214,99 @@ def main(config_path):
         print(results["metric_summary"].to_string())
 
         # 10. Save results
-        output_dir = PROJECT_ROOT / "reports" / "modeling"
+        run_name = config["experiment"]["run_name"]
+
+        output_dir = PROJECT_ROOT / "reports" / "modeling" / run_name
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        run_name = config["experiment"]["run_name"]
+        # Save feature information
+        feature_information = {
+            "raw_inputs": raw_feature_names,
+            "selected_features": X.columns.tolist(),
+            "transformed_features": transformed_feature_names,
+        }
+
+        features_path = output_dir / f"{run_name}_features.json"
+
+        with open(features_path, "w") as file:
+            json.dump(feature_information, file, indent=4)
+
+        # 11. Save out-of-fold predictions
+        oof_path = output_dir / f"{run_name}_oof_predictions.csv"
+
+        results["oof_predictions"].to_csv(
+            oof_path,
+            index=False,
+        )
+
+        # 12. Generate evaluation visualizations
+        print("\nGenerating evaluation visualizations...")
+
+        plots_dir = output_dir / "plots"
+        plots_dir.mkdir(parents=True, exist_ok=True)
+
+        oof_predictions = results["oof_predictions"]
+
+        # 12.1 Precision and Recall vs Threshold
+        threshold_results = calculate_threshold_metrics(
+            oof_predictions
+        )
+
+        threshold_summary = summarize_threshold_metrics(
+            threshold_results
+        )
+
+        threshold_summary.to_csv(
+            plots_dir / "threshold_metrics_summary.csv",
+            index=False,
+        )
+
+        threshold_results.to_csv(
+            plots_dir / "threshold_metrics_by_fold.csv",
+            index=False,
+        )
+
+        plot_threshold_metrics(
+            threshold_summary,
+            plots_dir / "threshold_metrics.png",
+        )
+
+        # 12.2 Fixed probability bins
+        fixed_bins = calculate_fixed_risk_bins(
+            oof_predictions,
+            n_bins=10,
+        )
+
+        fixed_bins.to_csv(
+            plots_dir / "fixed_risk_bins.csv",
+            index=False,
+        )
+
+        plot_fixed_risk_bins(
+            fixed_bins,
+            plots_dir / "fixed_risk_bins.png",
+        )
+
+        # 12.3 Quantile risk bins
+        quantile_bins = calculate_quantile_risk_bins(
+            oof_predictions,
+            n_bins=10,
+        )
+
+        quantile_bins.to_csv(
+            plots_dir / "quantile_risk_bins.csv",
+            index=False,
+        )
+
+        plot_quantile_risk_bins(
+            quantile_bins,
+            plots_dir / "quantile_risk_bins.png",
+        )
+
+        print("\nEvaluation visualizations generated successfully.")
+
+        # 13. Save results
+        print("\nSaving results...")
 
         results["fold_results"].to_csv(
             output_dir / f"{run_name}_folds.csv",
@@ -195,8 +319,10 @@ def main(config_path):
 
         print(f"\nResults saved in: {output_dir}")
         print("Experiment completed successfully.")
-        
-        # Log experiment artifacts
+
+        # 14. Log experiment artifacts
+        print("\nLogging experiment artifacts...")
+
         mlflow.log_artifact(str(config_path))
         mlflow.log_artifact(
             str(output_dir / f"{run_name}_folds.csv")
@@ -204,6 +330,23 @@ def main(config_path):
         mlflow.log_artifact(
             str(output_dir / f"{run_name}_summary.csv")
         )
+        mlflow.log_artifact(str(oof_path))
+
+        mlflow.log_param("feature_set", feature_set_name)
+        mlflow.log_param(
+            "selected_feature_names",
+            ",".join(X.columns.tolist()),
+        )
+        mlflow.log_artifact(str(features_path))
+
+        # 14.1 Log visualization artifacts
+        mlflow.log_artifacts(
+            str(plots_dir),
+            artifact_path="evaluation",
+        )
+
+        print("\nExperiment artifacts logged successfully.")
+        print("Experiment completed successfully.")
 
 
 if __name__ == "__main__":

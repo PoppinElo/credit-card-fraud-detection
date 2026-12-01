@@ -1,0 +1,29 @@
+experiment:
+  name: credit-fraud-detection-feature-selection
+  run_name: logistic-regression-backward-selection
+
+data:
+  train_path: data/raw/train.csv
+  target: is_fraud
+  id_column: id
+
+split:
+  path: data/splits/development_holdout_seed42.npz
+  cv_path: data/splits/development_stratified_5fold_seed42.npz
+
+features:
+  feature_engineering: true # el script run_feature_selection.py ya ejecuta el feature engineering
+
+model:
+  name: logistic_regression
+  params:
+    C: 1.0
+    max_iter: 2000
+    solver: lbfgs
+    random_state: 42
+
+selection:
+  tolerance: 0.0005
+
+validation:
+  n_jobs: -1

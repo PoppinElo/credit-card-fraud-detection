@@ -1,6 +1,8 @@
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 
+from src.features.engineering import CreditCardFeatureEngineer
+
 
 def build_logistic_regression(
     preprocessor,
@@ -8,32 +10,18 @@ def build_logistic_regression(
     max_iter=2000,
     solver="lbfgs",
     random_state=42,
+    feature_engineering=False,
 ):
     """
-    Construye un pipeline de preprocesamiento
-    y regresión logística.
+    Construye un pipeline de preprocesamiento y regresión logística.
 
     Parameters
     ----------
-    preprocessor : ColumnTransformer
+    preprocessor : sklearn transformer
         Transformador de variables.
 
-    C : float, default=1.0
-        Parámetro inverso de regularización.
-
-    max_iter : int, default=2000
-        Número máximo de iteraciones.
-
-    solver : str, default="lbfgs"
-        Algoritmo de optimización.
-
-    random_state : int, default=42
-        Semilla aleatoria.
-
-    Returns
-    -------
-    Pipeline
-        Pipeline completo de scikit-learn.
+    feature_engineering : bool, default=False
+        Indica si se deben generar variables adicionales.
     """
 
     classifier = LogisticRegression(
@@ -43,11 +31,16 @@ def build_logistic_regression(
         random_state=random_state,
     )
 
-    model = Pipeline(
-        steps=[
-            ("preprocessor", preprocessor),
-            ("classifier", classifier),
-        ]
-    )
+    steps = []
 
-    return model
+    if feature_engineering:
+        steps.append(
+            ("feature_engineering", CreditCardFeatureEngineer())
+        )
+
+    steps.extend([
+        ("preprocessor", preprocessor),
+        ("classifier", classifier),
+    ])
+
+    return Pipeline(steps=steps)

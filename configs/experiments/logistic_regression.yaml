@@ -4,8 +4,13 @@ experiment:
 
 data:
   train_path: data/raw/train.csv
+  test_path: data/raw/test.csv
   target: is_fraud
   id_column: id
+
+features:
+  name: all_features
+  columns: null
 
 model:
   name: logistic_regression
